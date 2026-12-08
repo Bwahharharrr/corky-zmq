@@ -774,12 +774,15 @@ mod tests {
         }
         let v = json!({ "data": rows });
         let s = format_json_pretty(&v);
-        assert!(
-            s.matches("... (").count() >= 1,
-            "expected an ellipsis for large data arrays"
+        let rendered: Value = serde_json::from_str(&s).unwrap();
+        assert_eq!(
+            rendered["data"],
+            json!([
+                [0, 1, 2, 3, 4, 5],
+                "... (33 more) ...",
+                [34, 35, 36, 37, 38, 39]
+            ])
         );
-        assert!(s.contains("[0, 1, 2, 3, 4, 5]"));
-        assert!(s.contains("[34, 35, 36, 37, 38, 39]"));
     }
 
     #[test]
