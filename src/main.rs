@@ -1,3 +1,4 @@
+use std::io::IsTerminal;
 use std::fs;
 use std::panic;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,8 +19,7 @@ const RETRY_BACKOFF_MS: u64 = 3000; // initial backoff between connection retrie
 const MAX_RETRIES: u32 = 10; // maximum retry attempts before giving up
 const MAX_BACKOFF_MS: u64 = 30_000; // maximum backoff interval (ms)
 
-const BYTES_PREVIEW_LEN: usize = 20; // byte preview length for non-UTF8 parts
-const MAX_OBJECT_KEYS: usize = 10; // keys to show when trimming top-level objects
+const TRACE_CHART_BYTE_LIMIT: usize = 64 * 1024;
 
 const DEFAULT_PROXY_XSUB_ENDPOINT: &str = "tcp://*:5557";
 const DEFAULT_PROXY_XPUB_ENDPOINT: &str = "tcp://*:5558";
@@ -33,23 +33,6 @@ const PROXY_CONTROL_ENDPOINT: &str = "inproc://proxy-control";
 const IDX_DIRECT_ROUTER: usize = 0;
 const IDX_CLIENT_ROUTER: usize = 1;
 const IDX_WORKER_ROUTER: usize = 2;
-
-// Cropping controls (arrays)
-const MAX_DEPTH: usize = 2;                 // limit recursion for performance
-const OUTER_HEAD: usize = 1;                // top-level array head items
-const OUTER_TAIL: usize = 1;                // top-level array tail items
-const OUTER_MIN_CROP_LEN: usize = 5;        // DO NOT crop arrays smaller than this at depth 0
-
-const INNER_MIN_CROP_LEN: usize = 30;       // DO NOT crop inner arrays smaller than this
-const ROW_LIST_HEAD: usize = 1;             // arrays-of-arrays (e.g., OHLCV rows) head
-const ROW_LIST_TAIL: usize = 1;             // arrays-of-arrays (e.g., OHLCV rows) tail
-const SCALAR_LIST_HEAD: usize = 3;          // arrays of scalars/strings head (e.g., colors)
-const SCALAR_LIST_TAIL: usize = 1;          // arrays of scalars/strings tail
-
-// Preferred keys to keep when trimming large top-level objects
-const IMPORTANT_KEYS: &[&str] = &[
-    "id", "symbol", "ticker", "type", "status", "desc", "timeframe", "title",
-];
 
 //
 // ------------------------------- Config --------------------------------------
@@ -114,18 +97,64 @@ fn load_config() -> Result<Config, String> {
 
     let config_content = fs::read_to_string(&config_path)
         .map_err(|e| format!("Failed to read config: {}", e))?;
-    let config: Config = toml::from_str(&config_content)
-        .map_err(|e| format!("Failed to parse config: {}", e))?;
-    Ok(config)
+    parse_config(&config_content)
+}
+
+fn parse_config(contents: &str) -> Result<Config, String> {
+    toml::from_str(contents).map_err(|error| {
+        let offset = error
+            .span()
+            .map_or(0, |span| span.start)
+            .min(contents.len());
+        let line = 1 + contents.as_bytes()[..offset]
+            .iter()
+            .filter(|&&c| c == b'\n')
+            .count();
+        format!("invalid broker configuration at line {line}")
+    })
 }
 
 //
 // ----------------------------- Logger setup ----------------------------------
 //
 
+fn stdout_is_journal() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Some(stream) = std::env::var_os("JOURNAL_STREAM") else {
+            return false;
+        };
+        let Ok(fd) = std::fs::metadata("/proc/self/fd/1") else {
+            return false;
+        };
+        stream
+            .to_str()
+            .is_some_and(|s| s == format!("{}:{}", fd.dev(), fd.ino()))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+fn journal_prefix(journal: bool, level: Level) -> &'static str {
+    if !journal {
+        return "";
+    }
+    match level {
+        Level::Error => "<3>",
+        Level::Warn => "<4>",
+        Level::Info => "<6>",
+        Level::Debug | Level::Trace => "<7>",
+    }
+}
+
 fn setup_logger(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
     struct CorkyLogger {
         max_level: LevelFilter,
+        color: bool,
+        journal: bool,
     }
 
     impl log::Log for CorkyLogger {
@@ -145,7 +174,11 @@ fn setup_logger(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
             let h = secs / 3600;
             let m = (secs % 3600) / 60;
             let s = secs % 60;
-            let timestamp = format!("{:02}:{:02}:{:02}", h, m, s);
+            let timestamp = if self.color {
+                format!("{h:02}:{m:02}:{s:02} UTC")
+            } else {
+                format!("unix_ms={}", now.as_millis())
+            };
 
             let msg = record.args().to_string();
 
@@ -163,7 +196,10 @@ fn setup_logger(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
                 Level::Info => {
                     if msg.contains("Starting") || msg.contains("started") {
                         (GREEN, "START")
-                    } else if msg.contains("Shutdown") || msg.contains("shutdown") || msg.contains("TERMINATE") {
+                    } else if msg.contains("Shutdown")
+                        || msg.contains("shutdown")
+                        || msg.contains("TERMINATE")
+                    {
                         (BLUE, "STOP ")
                     } else if msg.contains("bound to") || msg.contains("Broker loop started") {
                         (CYAN, "BIND ")
@@ -177,7 +213,14 @@ fn setup_logger(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
                 Level::Trace => (GRAY, "TRACE"),
             };
 
-            println!("{}{} [{}] {}{}", color, timestamp, prefix, msg, RESET);
+            if self.color {
+                println!("{color}{timestamp} [{prefix}] {msg}{RESET}");
+            } else {
+                println!(
+                    "{}{timestamp} [{prefix}] {msg}",
+                    journal_prefix(self.journal, record.level())
+                );
+            }
         }
 
         fn flush(&self) {}
@@ -185,7 +228,11 @@ fn setup_logger(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
 
     let level = if std::env::var("RUST_LOG").is_ok() {
         // Respect RUST_LOG if set
-        match std::env::var("RUST_LOG").unwrap_or_default().to_lowercase().as_str() {
+        match std::env::var("RUST_LOG")
+            .unwrap_or_default()
+            .to_lowercase()
+            .as_str()
+        {
             "trace" => LevelFilter::Trace,
             "debug" => LevelFilter::Debug,
             "info" => LevelFilter::Info,
@@ -204,8 +251,12 @@ fn setup_logger(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    log::set_boxed_logger(Box::new(CorkyLogger { max_level: level }))
-        .map(|()| log::set_max_level(level))?;
+    log::set_boxed_logger(Box::new(CorkyLogger {
+        max_level: level,
+        color: std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none(),
+        journal: stdout_is_journal(),
+    }))
+    .map(|()| log::set_max_level(level))?;
     Ok(())
 }
 
@@ -224,160 +275,111 @@ fn configure_socket(socket: &zmq::Socket) -> Result<(), zmq::Error> {
 }
 
 //
-// --------------------- Recursive JSON array cropping -------------------------
-//
-
-// Robust "row-like" detection: treat as list-of-arrays if >=80% of sampled
-// elements are arrays. Sample up to 32 elements, evenly spread.
-fn is_mostly_arrays(arr: &[Value]) -> bool {
-    let len = arr.len();
-    if len == 0 {
-        return false;
+// Application frames can contain chart captions, authenticated commands or opaque binary
+// data. Only the protocol verb and frame lengths belong in routine broker diagnostics.
+fn known_command(payload: &[u8]) -> Option<&'static str> {
+    fn trim(bytes: &[u8]) -> &[u8] {
+        bytes.trim_ascii_start()
     }
-    let sample_n = len.clamp(1, 32);
-    let step = len.div_ceil(sample_n);
-    let mut arrays = 0usize;
-    let mut taken = 0usize;
-    let mut i = 0usize;
-    while i < len && taken < sample_n {
-        if matches!(arr[i], Value::Array(_)) {
-            arrays += 1;
+    fn token(bytes: &[u8]) -> Option<(&str, &[u8])> {
+        let mut value = serde_json::Deserializer::from_slice(trim(bytes)).into_iter::<&str>();
+        let word = value.next()?.ok()?;
+        Some((word, trim(&trim(bytes)[value.byte_offset()..])))
+    }
+    let prefix = &payload[..payload.len().min(256)];
+    let (status, tail) = token(trim(prefix).strip_prefix(b"[")?)?;
+    let (command, tail) = token(tail.strip_prefix(b",")?)?;
+    if status != "ok" || !tail.starts_with(b",") {
+        return None;
+    }
+    match command {
+        "render_chart" => Some("render_chart"),
+        "send_message" => Some("send_message"),
+        "delivery_ack" => Some("delivery_ack"),
+        _ => None,
+    }
+}
+
+// At trace level a bounded public OHLCV/color sample remains available for chart debugging.
+// The allowlist applies to every displayed value, including malformed rows or color entries.
+fn chart_preview(chart: &Value) -> String {
+    fn sample(
+        values: &[Value],
+        head: usize,
+        tail: usize,
+        clean: impl Fn(&Value) -> Value,
+    ) -> Value {
+        if values.len() <= head + tail {
+            return Value::Array(values.iter().map(clean).collect());
         }
-        taken += 1;
-        i += step;
+        let mut result: Vec<_> = values[..head].iter().map(&clean).collect();
+        result.push(Value::String(format!(
+            "... ({} more) ...",
+            values.len() - head - tail
+        )));
+        result.extend(values[values.len() - tail..].iter().map(clean));
+        Value::Array(result)
     }
-    arrays * 100 >= taken * 80
-}
-
-fn format_json_pretty(value: &Value) -> String {
-    let cropped = crop_value(value, 0);
-    serde_json::to_string_pretty(&cropped).unwrap_or_else(|_| cropped.to_string())
-}
-
-fn crop_value(value: &Value, depth: usize) -> Value {
-    if depth > MAX_DEPTH {
-        return value.clone();
+    let mut view = serde_json::Map::new();
+    if let Some(rows) = chart.get("data").and_then(Value::as_array) {
+        view.insert(
+            "data".into(),
+            sample(rows, 1, 1, |row| {
+                row.as_array().map_or(Value::Null, |r| {
+                    Value::Array(
+                        r.iter()
+                            .take(6)
+                            .map(|v| {
+                                if v.is_number() {
+                                    v.clone()
+                                } else {
+                                    Value::Null
+                                }
+                            })
+                            .collect(),
+                    )
+                })
+            }),
+        );
     }
-
-    match value {
-        Value::Array(arr) => {
-            // Decide strategy based on depth and element "shape"
-            let row_like = is_mostly_arrays(arr);
-            let (min_len, head, tail) = if depth == 0 {
-                (OUTER_MIN_CROP_LEN, OUTER_HEAD, OUTER_TAIL)
-            } else if row_like {
-                (INNER_MIN_CROP_LEN, ROW_LIST_HEAD, ROW_LIST_TAIL)
-            } else {
-                (INNER_MIN_CROP_LEN, SCALAR_LIST_HEAD, SCALAR_LIST_TAIL)
-            };
-
-            // If small or near head+tail window, don't crop — but still recurse.
-            if arr.len() < min_len || arr.len() <= head + tail {
-                return Value::Array(
-                    arr.iter().map(|v| crop_value(v, depth + 1)).collect::<Vec<_>>(),
-                );
-            }
-
-            // Crop large lists only.
-            let mut out = Vec::with_capacity(head + 1 + tail);
-            for v in arr.iter().take(head) {
-                out.push(crop_value(v, depth + 1));
-            }
-            let omitted = arr.len() - (head + tail);
-            out.push(Value::String(format!("... ({} more) ...", omitted)));
-            let tail_start = arr.len() - tail;
-            for v in arr.iter().skip(tail_start) {
-                out.push(crop_value(v, depth + 1));
-            }
-            Value::Array(out)
+    for field in ["candle_colors", "volume_colors"] {
+        if let Some(colors) = chart.get(field).and_then(Value::as_array) {
+            view.insert(
+                field.into(),
+                sample(colors, 3, 1, |v| {
+                    v.as_str()
+                        .filter(|s| {
+                            (s.len() == 7 || s.len() == 9)
+                                && s.starts_with('#')
+                                && s.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit)
+                        })
+                        .map_or(Value::Null, |s| Value::String(s.into()))
+                }),
+            );
         }
-        Value::Object(map) => {
-            // Trim only *top-level* objects by key count; always recurse into values.
-            if depth == 0 && map.len() > MAX_OBJECT_KEYS {
-                let mut trimmed = serde_json::Map::with_capacity(MAX_OBJECT_KEYS + 1);
+    }
+    Value::Object(view).to_string()
+}
 
-                // 1) Insert prioritized keys in order, if present.
-                for k in IMPORTANT_KEYS {
-                    if let Some(v) = map.get(*k) {
-                        if trimmed.len() < MAX_OBJECT_KEYS {
-                            trimmed.insert((*k).to_string(), crop_value(v, depth + 1));
-                        }
-                    }
-                }
-                // 2) Fill the remaining budget with other keys in map order.
-                for (k, v) in map.iter() {
-                    if trimmed.len() >= MAX_OBJECT_KEYS {
-                        break;
-                    }
-                    if !trimmed.contains_key(k) {
-                        trimmed.insert(k.clone(), crop_value(v, depth + 1));
-                    }
-                }
-                // 3) Ellipsis marker with remaining count.
-                if map.len() > trimmed.len() {
-                    trimmed.insert(
-                        "...".to_string(),
-                        Value::String(format!("{} more keys", map.len() - trimmed.len())),
-                    );
-                }
-
-                Value::Object(trimmed)
-            } else {
-                let mut new_map = serde_json::Map::with_capacity(map.len());
-                for (k, v) in map.iter() {
-                    new_map.insert(k.clone(), crop_value(v, depth + 1));
-                }
-                Value::Object(new_map)
-            }
+fn message_diagnostic(parts: &[Vec<u8>], trace: bool) -> String {
+    let bytes: usize = parts.iter().map(Vec::len).sum();
+    let body = parts.last().map_or(&[][..], Vec::as_slice);
+    let command = known_command(body).unwrap_or("unknown");
+    let mut summary = format!("frames={} bytes={bytes} command={command}", parts.len());
+    if trace && command == "render_chart" && body.len() <= TRACE_CHART_BYTE_LIMIT {
+        if let Some(view) = serde_json::from_slice::<Value>(body)
+            .ok()
+            .and_then(|value| value.get(2).map(chart_preview))
+        {
+            summary.push_str(" chart=");
+            summary.push_str(&view);
         }
-        _ => value.clone(),
     }
-}
-
-//
-// ------------------------ Message formatting ---------------------------------
-//
-
-fn try_parse_json_bytes(part: &[u8]) -> Option<Value> {
-    serde_json::from_slice::<Value>(part).ok()
-}
-
-fn try_parse_json_str(s: &str) -> Option<Value> {
-    serde_json::from_str::<Value>(s).ok()
-}
-
-fn format_part(part: &[u8]) -> String {
-    if let Some(v) = try_parse_json_bytes(part) {
-        return format_json_pretty(&v);
-    }
-
-    if let Ok(s) = std::str::from_utf8(part) {
-        let t = s.trim();
-        if (t.starts_with('{') && t.ends_with('}')) || (t.starts_with('[') && t.ends_with(']')) {
-            if let Some(v) = try_parse_json_str(t) {
-                return format_json_pretty(&v);
-            }
-        }
-        return format!("\"{}\"", s.replace('"', "\\\""));
-    }
-
-    if part.len() > BYTES_PREVIEW_LEN {
-        format!("[{} bytes: {:?}...]", part.len(), &part[..BYTES_PREVIEW_LEN])
-    } else {
-        format!("{:?}", part)
-    }
+    summary
 }
 
 fn format_message(parts: &[Vec<u8>]) -> String {
-    if parts.is_empty() {
-        return "[empty message]".to_string();
-    }
-    let rendered: Vec<String> = parts.iter().map(|p| format_part(p)).collect();
-    if rendered.len() == 1 {
-        rendered[0].clone()
-    } else {
-        format!("[{}]", rendered.join(" | "))
-    }
+    message_diagnostic(parts, log::log_enabled!(log::Level::Trace))
 }
 
 //
@@ -426,7 +428,7 @@ fn forward_message(src: &zmq::Socket, dst: &zmq::Socket, src_name: &str, dst_nam
             match dst.send_multipart(&message, zmq::DONTWAIT) {
                 Ok(_) => {}
                 Err(zmq::Error::EAGAIN) => {
-                    warn!("(Broker) Send would block, dropping message");
+                    warn!("(Broker) send would block source={src_name} target={dst_name} {}", format_message(&message));
                 }
                 Err(e) => {
                     error!(
@@ -455,8 +457,7 @@ fn route_worker_message(worker_router: &zmq::Socket, client_router: &zmq::Socket
                 return;
             }
 
-            // First frame is the worker's identity (added by ROUTER)
-            let worker_id = &message[0];
+            // The original multipart message already includes the ROUTER identity for its echo.
             let payload = &message[1..];
 
             if log::log_enabled!(log::Level::Debug) {
@@ -467,13 +468,10 @@ fn route_worker_message(worker_router: &zmq::Socket, client_router: &zmq::Socket
             }
 
             // Echo back to the worker (for testing/acknowledgment)
-            let mut echo_msg = vec![worker_id.clone()];
-            echo_msg.extend_from_slice(payload);
-            debug!("(Broker) Echoing back to worker: {}", format_message(&echo_msg));
-            match worker_router.send_multipart(&echo_msg, zmq::DONTWAIT) {
+            match worker_router.send_multipart(&message, zmq::DONTWAIT) {
                 Ok(_) => {}
                 Err(zmq::Error::EAGAIN) => {
-                    warn!("(Broker) Send would block, dropping message");
+                    warn!("(Broker) send would block route=worker_echo {}", format_message(&message));
                 }
                 Err(e) => {
                     error!("(Broker) Error echoing to worker: {}", e);
@@ -485,7 +483,7 @@ fn route_worker_message(worker_router: &zmq::Socket, client_router: &zmq::Socket
                 match client_router.send_multipart(payload, zmq::DONTWAIT) {
                     Ok(_) => {}
                     Err(zmq::Error::EAGAIN) => {
-                        warn!("(Broker) Send would block, dropping message");
+                        warn!("(Broker) send would block route=client_router {}", format_message(&message));
                     }
                     Err(e) => {
                         debug!("(Broker) Cannot forward to client: {}", e);
@@ -520,7 +518,7 @@ fn route_direct_message(router: &zmq::Socket) {
                 match router.send_multipart([target_id, sender_id, payload], zmq::DONTWAIT) {
                     Ok(_) => {}
                     Err(zmq::Error::EAGAIN) => {
-                        warn!("(Broker) Send would block, dropping message");
+                        warn!("(Broker) send would block route=direct_router {}", format_message(&msg));
                     }
                     Err(e) => {
                         error!("(Broker) Error sending to direct_router: {}", e);
@@ -755,13 +753,120 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn no_crop_small_top_level_triplet() {
-        // ["qb-python", "rustcharts", ["ok", {...}]]
-        let v = json!(["qb-python", "rustcharts", ["ok", { "x": 1 }]]);
-        let s = format_json_pretty(&v);
+    fn a_malformed_shared_config_reports_its_location_without_echoing_private_fields() {
+        let err = parse_config("[logging]\nlevel = \"private-fixture")
+            .err()
+            .unwrap();
+        assert!(err.contains("line 2") && !err.contains("private-fixture"));
+    }
+
+    #[test]
+    fn broker_diagnostics_are_bounded_and_do_not_log_message_contents_or_routing_identities() {
+        let private = "PRIVATE-fixture\nnext-line";
+        for body in [
+            serde_json::to_vec(
+                &json!(["ok", "send_message", {"text": private, "chat_id": 5559876}]),
+            )
+            .unwrap(),
+            serde_json::to_vec(&json!(["ok", "delivery_ack", {"detail": private}])).unwrap(),
+            private.as_bytes().to_vec(),
+            vec![255; 4_000_000],
+        ] {
+            let frames = vec![private.as_bytes().to_vec(), vec![0; 4], body];
+            let summary = format_message(&frames);
+            assert!(
+                summary.contains("frames=3") && summary.contains("bytes="),
+                "{summary:.160}"
+            );
+            assert!(
+                summary.len() < 256
+                    && !summary.contains("PRIVATE")
+                    && !summary.contains("5559876")
+                    && !summary.contains('\n')
+            );
+        }
+    }
+
+    #[test]
+    fn chart_and_ack_frames_keep_their_identity_order_and_binary_contents_across_the_broker() {
+        let context = zmq::Context::new();
+        let worker_router = context.socket(zmq::ROUTER).unwrap();
+        let client_router = context.socket(zmq::ROUTER).unwrap();
+        let worker = context.socket(zmq::DEALER).unwrap();
+        let client = context.socket(zmq::DEALER).unwrap();
+        for socket in [&worker_router, &client_router, &worker, &client] {
+            socket.set_linger(0).unwrap();
+            socket.set_rcvtimeo(2000).unwrap();
+        }
+        worker_router.bind("inproc://chart-workers").unwrap();
+        client_router.bind("inproc://chart-clients").unwrap();
+        client_router.set_router_mandatory(true).unwrap();
+        worker.set_identity(b"render").unwrap();
+        client.set_identity(b"alerts").unwrap();
+        worker.connect("inproc://chart-workers").unwrap();
+        client.connect("inproc://chart-clients").unwrap();
+        client.send("ready", 0).unwrap();
+        assert_eq!(client_router.recv_multipart(0).unwrap()[0], b"alerts");
+        for body in [
+            b"\x89PNG\r\n\x1a\n\0\xff".as_slice(),
+            "blue → yellow · o".as_bytes(),
+        ] {
+            let frames = [b"alerts".as_slice(), b"", body];
+            worker.send_multipart(frames, 0).unwrap();
+            route_worker_message(&worker_router, &client_router);
+            assert_eq!(worker.recv_multipart(0).unwrap(), frames);
+            assert_eq!(client.recv_multipart(0).unwrap(), frames[1..]);
+        }
+        assert!(matches!(
+            client.recv_multipart(zmq::DONTWAIT),
+            Err(zmq::Error::EAGAIN)
+        ));
+        assert!(matches!(
+            worker.recv_multipart(zmq::DONTWAIT),
+            Err(zmq::Error::EAGAIN)
+        ));
+    }
+
+    #[test]
+    fn trace_only_exposes_bounded_numeric_chart_rows_and_valid_colors() {
+        let secret = "PRIVATE-fixture";
+        let chart = json!({"title":secret,"desc":secret, "chat_id":5559876,
+            "data":[[1,2,3,4,5,6,secret],[secret,9]], "candle_colors":["#aa9881",secret],
+            "volume_colors":[{"name":secret}], "studies":{"note":secret}});
+        let raw = serde_json::to_vec(&json!(["ok", "render_chart", chart])).unwrap();
+        let trace = message_diagnostic(&[raw.clone()], true);
         assert!(
-            !s.contains("... ("),
-            "should not crop small outer arrays; got: {s}"
+            trace.contains("command=render_chart")
+                && trace.contains("#aa9881")
+                && trace.contains("[1,2,3,4,5,6]")
+        );
+        assert!(!trace.contains(secret) && !trace.contains("5559876") && !trace.contains('\n'));
+        assert!(!message_diagnostic(&[raw.clone()], false).contains("#aa9881"));
+        let large =
+            serde_json::to_vec(&json!(["ok","render_chart",{"desc": "p".repeat(2_000_000)}]))
+                .unwrap();
+        assert!(message_diagnostic(&[large], true).ends_with("command=render_chart"));
+        assert!(
+            message_diagnostic(&[b" [ \"ok\" ,  \"send_message\" , {}".to_vec()], true)
+                .contains("command=send_message")
+        );
+        assert!(
+            message_diagnostic(&[b"[\"ok\",\"send_message\"x".to_vec()], true)
+                .contains("command=unknown")
+        );
+    }
+
+    #[test]
+    fn a_small_chart_keeps_all_public_samples_and_an_unknown_triplet_only_records_its_shape() {
+        let small =
+            json!({"data":[[1,2,3,4,5,6],[7,8,9,10,11,12]], "candle_colors":["#000000","#ffffff"]});
+        let view: Value = serde_json::from_str(&chart_preview(&small)).unwrap();
+        assert_eq!(view, small);
+        let nested = json!(["qb-python", "rustcharts", ["ok", {"x": 1}]]);
+        let bytes = serde_json::to_vec(&nested).unwrap();
+        assert_eq!(
+            message_diagnostic(&[bytes.clone()], true),
+            format!("frames=1 bytes={} command=unknown", bytes.len())
         );
     }
 
@@ -773,7 +878,7 @@ mod tests {
             rows.push(json!([i, i + 1, i + 2, i + 3, i + 4, i + 5]));
         }
         let v = json!({ "data": rows });
-        let s = format_json_pretty(&v);
+        let s = chart_preview(&v);
         let rendered: Value = serde_json::from_str(&s).unwrap();
         assert_eq!(
             rendered["data"],
@@ -791,7 +896,7 @@ mod tests {
             .map(|i| Value::String(format!("#{:06X}", i)))
             .collect();
         let v = json!({ "candle_colors": colors });
-        let s = format_json_pretty(&v);
+        let s = chart_preview(&v);
         assert!(
             s.matches("... (").count() >= 1,
             "expected an ellipsis for large scalar arrays"
