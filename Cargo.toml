@@ -26,3 +26,4 @@ ctrlc = "3.4"
 
 [corky] 
 is_corky_package = true
+qubes_autostart = true
